@@ -268,6 +268,7 @@ main{
 .sheet button:active{background:rgba(255,255,255,.06)}
 .sheet hr{border:none;border-top:1px solid var(--line);margin:4px 8px}
 .sheet .muted{color:var(--muted)}
+.sheet button.danger{color:#f87171}
 
 /* 日期编辑弹层 */
 .modal{
@@ -355,7 +356,8 @@ body.sorting .tabbar{opacity:.45}
       <p class="note">清除浏览器数据或卸载应用会导致记录丢失。</p>
       <p class="note">每天的任务由你自己填写，四个板块独立记录。</p>
       <p class="note">点击任务文字可修改内容，点击左侧圆圈切换完成状态。</p>
-      <p class="note">长按任务：可设为本周每天重复，或进入拖动调整顺序。</p>
+      <p class="note">长按任务：可「设为本周每天」，已设置的会变为「取消本周每天」，或进入拖动调整顺序。</p>
+      <p class="note">「设为本周每天」从当天延伸到本周日；已设置的任务不会重复添加，取消会移除后续天的副本、保留起始日任务。</p>
     </div>
     <div class="card">
       <p class="card-sub">数据备份</p>
@@ -369,7 +371,7 @@ body.sorting .tabbar{opacity:.45}
     <div class="card" style="padding:14px">
       <button class="btn danger" id="clearBtn" type="button">清空全部数据</button>
     </div>
-    <p class="hint">每日任务 · v4.0</p>
+    <p class="hint">每日任务 · v5.0</p>
   </section>
 </main>
 
@@ -917,14 +919,23 @@ body.sorting .tabbar{opacity:.45}
   // ---- 长按操作菜单 ----
   var sheetEl = document.getElementById('sheet');
   var sheetMask = document.getElementById('sheetMask');
+  var sheetRepeatBtn = document.getElementById('sheetRepeat');
   var sheetCtx = null;
 
   function openSheet(cat, key, i) {
     var d = getDayData(key, false);
     var t = d && d[cat.id] && d[cat.id][i];
     if (!t) return;
-    sheetCtx = { cat: cat, key: key, i: i };
+    var st = weeklyStatus(cat, key, i);
+    sheetCtx = { cat: cat, key: key, i: i, action: (st && st.set) ? 'cancel' : 'set' };
     document.getElementById('sheetTitle').textContent = t.text;
+    if (sheetCtx.action === 'cancel') {
+      sheetRepeatBtn.textContent = '🚫 取消本周每天';
+      sheetRepeatBtn.classList.add('danger');
+    } else {
+      sheetRepeatBtn.textContent = '📅 设为本周每天';
+      sheetRepeatBtn.classList.remove('danger');
+    }
     sheetEl.classList.add('show');
     sheetMask.classList.add('show');
   }
@@ -971,10 +982,12 @@ body.sorting .tabbar{opacity:.45}
     });
   }
 
-  document.getElementById('sheetRepeat').addEventListener('click', function () {
+  sheetRepeatBtn.addEventListener('click', function () {
     if (!sheetCtx) return;
-    repeatWeekly(sheetCtx.cat, sheetCtx.key, sheetCtx.i);
+    var ctx = sheetCtx;
     closeSheet();
+    if (ctx.action === 'cancel') cancelWeekly(ctx.cat, ctx.key, ctx.i);
+    else repeatWeekly(ctx.cat, ctx.key, ctx.i);
   });
   document.getElementById('sheetSort').addEventListener('click', function () {
     if (!sheetCtx) return;
@@ -989,33 +1002,117 @@ body.sorting .tabbar{opacity:.45}
   document.getElementById('sheetCancel').addEventListener('click', closeSheet);
   sheetMask.addEventListener('click', closeSheet);
 
-  function repeatWeekly(cat, key, i) {
-    var d = getDayData(key, false);
-    if (!d || !d[cat.id] || !d[cat.id][i]) return;
-    var task = d[cat.id][i];
-
+  // 从 key 的下一天到本周日的所有日期 key
+  function weekTailKeys(key) {
     var start = new Date(key + 'T12:00:00');
     var weekEnd = addDays(startOfWeek(new Date()), 6);
-    if (start > weekEnd) weekEnd = new Date(start);
-    var cur = new Date(start);
-    var count = 0;
-
+    var out = [];
+    if (start >= weekEnd) return out;
+    var cur = addDays(start, 1);
     while (cur <= weekEnd) {
-      var k = dayKey(cur);
-      if (k !== key) {
-        var d2 = ensureDay(k);
-        var exists = d2[cat.id].some(function (t) { return t.text === task.text; });
-        if (!exists) {
-          d2[cat.id].push({ text: task.text, done: false });
-          count++;
-        }
-      }
+      out.push(dayKey(cur));
       cur = addDays(cur, 1);
     }
+    return out;
+  }
+
+  // 判断该任务是否已设为本周每天（wid 为组标记，兼容无标记的旧数据）
+  function weeklyStatus(cat, key, i) {
+    var d = getDayData(key, false);
+    var t = d && d[cat.id] && d[cat.id][i];
+    if (!t) return null;
+    if (t.wid) return { set: true, wid: t.wid, legacy: false };
+    var tail = weekTailKeys(key);
+    if (!tail.length) return { set: false, wid: null, legacy: false };
+    var all = tail.every(function (k) {
+      var dd = getDayData(k, false);
+      return dd && dd[cat.id] && dd[cat.id].some(function (x) { return x.text === t.text; });
+    });
+    return { set: all, wid: null, legacy: all };
+  }
+
+  function repeatWeekly(cat, key, i) {
+    var st = weeklyStatus(cat, key, i);
+    if (!st) return;
+    if (st.set) { toast('该任务已设为本周每天，无需重复设置'); return; }
+    var tail = weekTailKeys(key);
+    if (!tail.length) { toast('今天已是本周最后一天，无需设置'); return; }
+
+    var d = getDayData(key, false);
+    var task = d[cat.id][i];
+    var wid = 'w' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    task.wid = wid;
+
+    var count = 0;
+    tail.forEach(function (k) {
+      var d2 = ensureDay(k);
+      var hit = null;
+      d2[cat.id].some(function (x) {
+        if (x.text === task.text) { hit = x; return true; }
+        return false;
+      });
+      if (hit) {
+        if (!hit.wid) hit.wid = wid;
+      } else {
+        d2[cat.id].push({ text: task.text, done: false, wid: wid });
+        count++;
+      }
+    });
     save();
     refresh(key);
     if (currentTab === 'week') renderWeek();
-    toast(count ? '已复制到本周剩余 ' + count + ' 天' : '本周剩余天数都已安排');
+    toast(count ? '已设为本周每天 · 新增 ' + count + ' 天' : '已设为本周每天');
+  }
+
+  function cancelWeekly(cat, key, i) {
+    var st = weeklyStatus(cat, key, i);
+    if (!st || !st.set) { toast('该任务未设为本周每天'); return; }
+    var d0 = getDayData(key, false);
+    var task = d0 && d0[cat.id] && d0[cat.id][i];
+    if (!task) return;
+    var wid = st.wid;
+    var text = task.text;
+    var inRange = {};
+    [key].concat(weekTailKeys(key)).forEach(function (k) { inRange[k] = 1; });
+
+    // 收集整组：新数据按 wid 精确定位，旧数据按本周范围内同名任务
+    var targets = [];
+    Object.keys(state.days).forEach(function (k) {
+      var dd = state.days[k];
+      if (!dd || !Array.isArray(dd[cat.id])) return;
+      dd[cat.id].forEach(function (x, idx) {
+        var match = wid ? (x.wid === wid) : (inRange[k] && x.text === text);
+        if (match) targets.push({ key: k, idx: idx });
+      });
+    });
+    if (!targets.length) { toast('未找到可取消的重复任务'); return; }
+
+    // 保留日期最早的一条（起始日），其余副本删除
+    var keep = targets.slice().sort(function (a, b) {
+      if (a.key !== b.key) return a.key < b.key ? -1 : 1;
+      return a.idx - b.idx;
+    })[0];
+
+    var byKey = {};
+    targets.forEach(function (o) {
+      if (o.key === keep.key && o.idx === keep.idx) return;
+      (byKey[o.key] = byKey[o.key] || []).push(o.idx);
+    });
+    var removed = 0;
+    Object.keys(byKey).forEach(function (k) {
+      var arr = state.days[k][cat.id];
+      byKey[k].sort(function (a, b) { return b - a; }).forEach(function (idx) {
+        if (arr[idx]) { arr.splice(idx, 1); removed++; }
+      });
+    });
+    var keepTask = state.days[keep.key] && state.days[keep.key][cat.id][keep.idx];
+    if (keepTask) delete keepTask.wid;
+
+    save();
+    refresh(key);
+    if (modalKey && modalKey !== key) renderModal(modalKey);
+    if (currentTab === 'week') renderWeek();
+    toast('已取消本周每天 · 移除 ' + removed + ' 天，保留起始日任务');
   }
 
   // ---- 排序模式 ----
